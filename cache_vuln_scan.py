@@ -44,6 +44,10 @@ USAGE
   # Mix orgs, users, and yourself in one invocation:
   uv run cache_vuln_scan.py --orgs cncf --users adnaneKhan --me
 
+  # Skip orgs you already cover with another tool (e.g. zizmor-reusable
+  # deployed across an org's action repos):
+  uv run cache_vuln_scan.py --exclude-orgs lfreleng-actions cncf
+
   # Scan a single repo (quick test):
   uv run cache_vuln_scan.py --repos owner/name
 
@@ -287,10 +291,20 @@ RX_SCRIPT_KW = re.compile(r"^\s*script\s*:\s*(\|[+-]?|>[+-]?|.*)$")
 CACHE_ACTION_RX = re.compile(
     r"\b(actions/cache|actions/cache/restore|actions/cache/save)@", re.I
 )
-SETUP_WITH_CACHE_RX = re.compile(
+# Matches the `uses: actions/setup-*@...` line. NOTE: the presence of one
+# of these actions does NOT by itself mean caching is enabled — those
+# actions only cache when the step passes `cache:` in its `with:` block.
+# Use `_setup_action_has_cache_input()` to actually decide.
+SETUP_ACTION_RX = re.compile(
     r"\bactions/(setup-node|setup-python|setup-java|setup-go|setup-ruby|"
     r"setup-dotnet|setup-elixir|setup-haskell)@",
     re.I,
+)
+# Match an indented `cache:` key with a non-empty / non-false value.
+# We intentionally allow `cache: pip`, `cache: 'npm'`, `cache: "maven"`,
+# `cache: true`, etc., but not `cache: false` or `cache: ""`.
+_CACHE_INPUT_RX = re.compile(
+    r"^\s*cache\s*:\s*(?!false\b|''|\"\"|\s*$)(\S)", re.I
 )
 
 CHECKOUT_RX = re.compile(r"\bactions/checkout@", re.I)
@@ -418,6 +432,30 @@ def find_in_run_blocks(text: str, finder: re.Pattern) -> list[tuple[int, str]]:
     return hits
 
 
+def _setup_action_has_cache_input(text: str) -> bool:
+    """True if any actions/setup-* step has a `cache:` input in its
+    `with:` block. The presence of `actions/setup-python` alone does NOT
+    enable caching — the user must opt in by passing `cache:`."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not SETUP_ACTION_RX.search(line):
+            continue
+        # Determine the step's base indent (the line containing `uses:`).
+        base_indent = len(line) - len(line.lstrip(" "))
+        # Walk forward until the indent drops back to / below the step's
+        # base indent — that's the end of this step's `with:` block.
+        for ln in lines[i + 1:]:
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            ln_indent = len(ln) - len(ln.lstrip(" "))
+            if ln_indent <= base_indent:
+                break
+            if _CACHE_INPUT_RX.match(ln):
+                return True
+    return False
+
+
 def find_dangerous_checkout(text: str) -> list[tuple[int, str]]:
     """Find actions/checkout steps that pass an untrusted ref/sha."""
     lines = text.splitlines()
@@ -451,8 +489,13 @@ def scan_workflow(
     triggers = _trigger_names(text)
     perms = _permissions_block(text)
     actions_write = bool(ACTIONS_WRITE_RX.search(perms))
-    uses_cache = bool(CACHE_ACTION_RX.search(text)) or bool(
-        SETUP_WITH_CACHE_RX.search(text)
+    # A workflow "uses a cache" only if it explicitly opts in: either via
+    # actions/cache(/restore|/save) directly, or by passing `cache: ...`
+    # to one of the actions/setup-* actions. Just `uses: actions/setup-python`
+    # with only `python-version` does NOT enable caching (false positive
+    # against lfreleng-actions confirmed this).
+    uses_cache = bool(CACHE_ACTION_RX.search(text)) or _setup_action_has_cache_input(
+        text
     )
 
     def add(rule, severity, message, line, snippet, **extra):
@@ -499,7 +542,7 @@ def scan_workflow(
         # without explicit checkout of untrusted ref, since downstream steps
         # may consume PR content.
         if uses_cache:
-            ln = line_of(text, CACHE_ACTION_RX) or line_of(text, SETUP_WITH_CACHE_RX) or 1
+            ln = line_of(text, CACHE_ACTION_RX) or line_of(text, SETUP_ACTION_RX) or 1
             add(
                 "pr-target-cache",
                 "high",
@@ -858,6 +901,18 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     p.add_argument(
+        "--exclude-orgs",
+        nargs="*",
+        default=None,
+        metavar="OWNER",
+        help=(
+            "Skip repos whose owner matches one of these logins. "
+            "Useful when an org is already covered by another tool "
+            "(e.g. zizmor-reusable deployed across an org's action "
+            "repos) and you want this scanner to focus on the rest."
+        ),
+    )
+    p.add_argument(
         "--admin-only",
         action="store_true",
         help="Skip repos where you don't have admin permission.",
@@ -945,6 +1000,23 @@ def main() -> int:
         seen.add(r["full_name"])
         deduped.append(r)
     repos = deduped
+
+    # Apply --exclude-orgs after enumeration so it filters auto-discovered
+    # repos as well as explicit --orgs/--users/--repos selections.
+    if args.exclude_orgs:
+        excluded = {o.lower() for o in args.exclude_orgs}
+        before = len(repos)
+        repos = [
+            r for r in repos
+            if r["full_name"].split("/", 1)[0].lower() not in excluded
+        ]
+        skipped = before - len(repos)
+        if skipped:
+            print(
+                f"[+] Excluded {skipped} repos via --exclude-orgs "
+                f"({', '.join(sorted(excluded))})",
+                file=sys.stderr,
+            )
 
     print(f"[+] {len(repos)} repos to scan", file=sys.stderr)
 

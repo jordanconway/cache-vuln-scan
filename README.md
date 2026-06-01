@@ -78,6 +78,10 @@ uv run cache_vuln_scan.py --me
 # Mix orgs, users, and yourself — results are deduped:
 uv run cache_vuln_scan.py --orgs cncf --users adnaneKhan --me
 
+# Skip orgs already covered by another tool (e.g. zizmor running in CI
+# across the org's repos):
+uv run cache_vuln_scan.py --exclude-orgs lfreleng-actions cncf
+
 # Quick single-repo test (no listing call):
 uv run cache_vuln_scan.py --repos AdnaneKhan/Cacheract
 
@@ -96,13 +100,14 @@ uv run cache_vuln_scan.py -v
 GitHub serves repos for orgs and user namespaces from **different API
 endpoints**, so the script needs to know which one to hit:
 
-| Flag      | Endpoint hit                                    | Scope                                                |
-| --------- | ----------------------------------------------- | ---------------------------------------------------- |
-| `--orgs`  | `/orgs/{login}/repos`                           | All repos in the org you can see (private if you're a member, public otherwise) |
-| `--users` | `/users/{login}/repos`                          | **Public** repos owned by that user namespace        |
-| `--me`    | `/user/repos?affiliation=owner&visibility=all`  | **Everything you own — public + private.** Use this for your own account. |
-| `--repos` | `/repos/{owner}/{name}`                         | Specific repos (e.g. for spot-checks)                |
-| (none)    | `/user/orgs` → per-org + `/user/repos`          | Everything you have read access to: all your orgs + your own personal repos + collaborator repos |
+| Flag             | Endpoint hit                                    | Scope                                                |
+| ---------------- | ----------------------------------------------- | ---------------------------------------------------- |
+| `--orgs`         | `/orgs/{login}/repos`                           | All repos in the org you can see (private if you're a member, public otherwise) |
+| `--users`        | `/users/{login}/repos`                          | **Public** repos owned by that user namespace        |
+| `--me`           | `/user/repos?affiliation=owner&visibility=all`  | **Everything you own — public + private.** Use this for your own account. |
+| `--repos`        | `/repos/{owner}/{name}`                         | Specific repos (e.g. for spot-checks)                |
+| `--exclude-orgs` | (filter, post-enumeration)                      | Drop repos whose owner matches — applied after every other selector |
+| (none)           | `/user/orgs` → per-org + `/user/repos`          | Everything you have read access to: all your orgs + your own personal repos + collaborator repos |
 
 Don't know if a login is a user or an org? `--users` will fall back to the
 org endpoint automatically on 404, so passing the wrong flag isn't fatal.
@@ -168,6 +173,14 @@ reports.
 
 ## False positives & calibration tips
 
+- **`setup-*` actions only count as cache users when `cache:` is set.**
+  `uses: actions/setup-python@v6` with only `python-version` does **not**
+  enable caching, and the scanner correctly ignores it. The
+  cache-related rules (`cache-in-release`, `cache-with-secrets`,
+  `pr-target-cache`, `actions-write-cache`) require either
+  `actions/cache(/save|/restore)@…` or a `setup-*` step with a `cache:`
+  input (e.g. `cache: pip`, `cache: 'npm'`). `cache: false` is treated
+  as no cache, as expected.
 - **`cache-in-release`** can fire on test workflows that happen to call
   `docker push` against a local registry. Review before opening tickets.
 - **`script-injection`** is regex-based; it currently lists only the
@@ -294,6 +307,37 @@ the repo settings on github.com and can't be expressed as files:
 - **Enable GitHub Secret Scanning push protection.**
 - **Once the Harden-Runner audit-mode log shows a stable egress
   baseline,** switch `egress-policy: audit` → `block` in each workflow.
+
+## Relationship to other tools (zizmor, actionlint)
+
+This scanner is intentionally narrow — Cacheract / cache-poisoning and
+the script-injection / unsafe-checkout vulnerabilities that feed it.
+[`zizmor`](https://github.com/woodruffw/zizmor) is a broader-purpose
+GitHub Actions linter with a larger ruleset, an active community, and
+shared-workflow patterns (for example, the Linux Foundation maintains
+a `zizmor-reusable` workflow for its action repos) that make it easy
+to enforce across many repos at once. If you've already got `zizmor`
+running in CI on an org's repos, you likely don't need to run
+`cache_vuln_scan` against that same org in addition.
+
+Where this scanner remains useful when `zizmor` is already deployed:
+
+- **Cross-org sweeps from a workstation.** A single command spans
+  every org and user namespace you have access to, with per-owner +
+  dated reports for tracking trend over time. Useful for periodic
+  estate-wide audits rather than per-repo CI enforcement.
+- **Independent second opinion.** Different parser, different ruleset.
+  Useful as a verification pass against a small high-value subset of
+  workflows.
+- **Repos without CI to run zizmor in.** Personal / archived repos,
+  one-shot research forks, etc.
+
+When the two overlap, use `--exclude-orgs` to keep the scope clean:
+
+```bash
+# Sweep everything except the orgs already covered by zizmor in CI
+uv run cache_vuln_scan.py --exclude-orgs lfreleng-actions cncf openssf
+```
 
 ## Limitations
 

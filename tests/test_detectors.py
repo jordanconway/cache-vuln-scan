@@ -335,3 +335,81 @@ finally:
     _shutil.rmtree(tmp)
 
 print("\nAll detector + writer tests passed.")
+
+
+# --- Fixture 13: setup-python without cache: is NOT a cache user ------------
+# Regression for the false-positive seen against lfreleng-actions:
+# `actions/setup-python@v6` with only `python-version` does NOT enable
+# caching. The cache-* rules must not fire on this workflow.
+SETUP_NO_CACHE = """\
+on: push
+permissions:
+  contents: read
+  actions: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish
+"""
+r = rules(SETUP_NO_CACHE)
+assert "cache-with-secrets" not in r, f"False positive: {r}"
+assert "cache-in-release" not in r, f"False positive: {r}"
+assert "actions-write-cache" not in r, f"False positive: {r}"
+print("OK  setup-python without cache: not flagged as a cache user")
+
+
+# --- Fixture 14: setup-python WITH cache: IS a cache user -------------------
+SETUP_WITH_CACHE = """\
+on: push
+permissions:
+  contents: read
+  actions: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish
+"""
+r = rules(SETUP_WITH_CACHE)
+assert "cache-with-secrets" in r, r
+assert "cache-in-release" in r, r
+assert "actions-write-cache" in r, r
+print("OK  setup-python with cache: still flagged (true positive)")
+
+
+# --- Fixture 15: setup-python with cache: false is NOT a cache user ---------
+SETUP_CACHE_FALSE = """\
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: false
+      - env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: echo build
+"""
+r = rules(SETUP_CACHE_FALSE)
+assert "cache-with-secrets" not in r, f"False positive on cache: false: {r}"
+print("OK  setup-python with cache: false NOT flagged")
+
+
+print("\nAll detector + writer + regression tests passed.")
