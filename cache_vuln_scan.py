@@ -329,7 +329,6 @@ RELEASE_KEYWORDS = [
     r"\bsoftprops/action-gh-release\b",
     r"\bjs-?devtools/npm-publish\b",
     r"\bpypa/gh-action-pypi-publish\b",
-    r"\bdocker/build-push-action\b.*push:\s*true",
 ]
 RX_RELEASE = re.compile("|".join(RELEASE_KEYWORDS), re.I)
 
@@ -349,6 +348,13 @@ SENSITIVE_SECRET_RX = re.compile(
 )
 
 ACTIONS_WRITE_RX = re.compile(r"^\s*actions\s*:\s*write\s*$", re.I | re.M)
+# `permissions: write-all` is a shorthand that grants every write permission,
+# including `actions: write`. It may sit at the top level or inside a job.
+PERMS_WRITE_ALL_RX = re.compile(r"^\s*permissions\s*:\s*write-all\s*(?:#.*)?$", re.I | re.M)
+# docker/build-push-action publishes an image only when `push: true` (its
+# default is false). The `uses:` and `push:` keys sit on separate lines.
+DOCKER_BUILD_PUSH_RX = re.compile(r"\bdocker/build-push-action\b", re.I)
+DOCKER_PUSH_TRUE_RX = re.compile(r"^\s*push\s*:\s*true\s*(?:#.*)?$", re.I | re.M)
 
 
 def _split_workflow_top(text: str) -> dict[str, str]:
@@ -359,7 +365,11 @@ def _split_workflow_top(text: str) -> dict[str, str]:
     current = None
     for line in text.splitlines():
         if line and not line[0].isspace() and not line.lstrip().startswith("#"):
-            key = line.split(":", 1)[0].strip().lower()
+            # Strip surrounding quotes: YAML 1.1 treats `on` as a boolean, so
+            # authors often quote the key (`"on":` / `'on':`). Without this the
+            # whole trigger section is dropped and every trigger-based rule
+            # silently never fires.
+            key = line.split(":", 1)[0].strip().strip("'\"").lower()
             if key and re.match(r"^[a-z_-]+$", key):
                 current = key
                 sections.setdefault(current, []).append(line)
@@ -373,26 +383,53 @@ def _trigger_names(text: str) -> set[str]:
     sections = _split_workflow_top(text)
     on_block = sections.get("on", "")
     triggers: set[str] = set()
-    # `on: push` / `on: [push, pull_request]` / `on:\n  push:\n  pull_request:`
+    # Inline forms: `on: push` / `on: [push, pull_request]`, with the `on` key
+    # optionally quoted (`"on": push`).
     first = on_block.split("\n", 1)[0]
-    m = re.match(r"^\s*on\s*:\s*(.*)$", first)
-    rest = ""
-    if m:
-        rest = m.group(1).strip()
+    m = re.match(r"^\s*[\"']?on[\"']?\s*:\s*(.*)$", first)
+    rest = m.group(1).strip() if m else ""
+    rest = rest.split("#", 1)[0].strip()  # drop a trailing inline comment
     if rest:
         rest = rest.strip("[] ").replace("'", "").replace('"', "")
         for t in re.split(r"[\s,]+", rest):
             if t:
                 triggers.add(t)
+    # Block form: the triggers are the DIRECT children of `on:`, at the first
+    # child indent. Deeper-indented lines are per-trigger config (branches:,
+    # types:, ...) and must not be mistaken for triggers. A trigger may be
+    # followed by an inline map (`pull_request_target: {types: [opened]}`), so
+    # do not require the line to end at the colon.
+    child_indent = None
     for line in on_block.splitlines()[1:]:
-        m = re.match(r"^\s{1,4}([a-z_]+)\s*:?\s*$", line)
-        if m:
-            triggers.add(m.group(1))
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            break
+        if child_indent is None:
+            child_indent = indent
+        if indent == child_indent:
+            mm = re.match(r"\s*([A-Za-z_][\w-]*)\s*:", line)
+            if mm:
+                triggers.add(mm.group(1))
     return triggers
 
 
-def _permissions_block(text: str) -> str:
-    return _split_workflow_top(text).get("permissions", "")
+def _grants_actions_write(text: str) -> bool:
+    """True if any permissions block - top-level OR inside a job - grants
+    `actions: write`, directly or via the `write-all` shorthand. Job-level
+    permissions do not live in the top-level section, so scan the whole file
+    (ACTIONS_WRITE_RX is line-anchored with re.M)."""
+    return bool(ACTIONS_WRITE_RX.search(text) or PERMS_WRITE_ALL_RX.search(text))
+
+
+def _publishes(text: str) -> bool:
+    """True if the workflow publishes/releases artifacts. Covers the keyword
+    list plus docker/build-push-action with `push: true` (whose `uses:` and
+    `push:` keys sit on separate lines, so a single-line regex misses it)."""
+    if RX_RELEASE.search(text):
+        return True
+    return bool(DOCKER_BUILD_PUSH_RX.search(text) and DOCKER_PUSH_TRUE_RX.search(text))
 
 
 def find_in_run_blocks(text: str, finder: re.Pattern) -> list[tuple[int, str]]:
@@ -487,8 +524,7 @@ def scan_workflow(
 ) -> list[Finding]:
     findings: list[Finding] = []
     triggers = _trigger_names(text)
-    perms = _permissions_block(text)
-    actions_write = bool(ACTIONS_WRITE_RX.search(perms))
+    actions_write = _grants_actions_write(text)
     # A workflow "uses a cache" only if it explicitly opts in: either via
     # actions/cache(/restore|/save) directly, or by passing `cache: ...`
     # to one of the actions/setup-* actions. Just `uses: actions/setup-python`
@@ -579,8 +615,8 @@ def scan_workflow(
         )
 
     # 5) Cache in release/publish context
-    if uses_cache and RX_RELEASE.search(text):
-        ln = line_of(text, RX_RELEASE) or 1
+    if uses_cache and _publishes(text):
+        ln = line_of(text, RX_RELEASE) or line_of(text, DOCKER_BUILD_PUSH_RX) or 1
         add(
             "cache-in-release",
             "high",
@@ -606,7 +642,7 @@ def scan_workflow(
 
     # 7) actions: write + cache (Cacheract persistence precondition)
     if actions_write and uses_cache:
-        ln = line_of(text, ACTIONS_WRITE_RX) or 1
+        ln = line_of(text, ACTIONS_WRITE_RX) or line_of(text, PERMS_WRITE_ALL_RX) or 1
         add(
             "actions-write-cache",
             "medium",
