@@ -412,4 +412,128 @@ assert "cache-with-secrets" not in r, f"False positive on cache: false: {r}"
 print("OK  setup-python with cache: false NOT flagged")
 
 
+# --- Fixture 16: quoted `"on":` key still parses triggers -------------------
+# YAML 1.1 treats `on` as a boolean, so authors often quote the key. The
+# section split must not drop it, or every trigger-based rule goes silent.
+Q_ON = """\
+"on":
+  pull_request_target:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+"""
+assert "pr-target-checkout" in rules(Q_ON), rules(Q_ON)
+print('OK  quoted "on": key still detects triggers')
+
+
+# --- Fixture 17: inline-map trigger -----------------------------------------
+INLINE_MAP = """\
+on:
+  pull_request_target: {types: [opened]}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+"""
+assert "pr-target-checkout" in rules(INLINE_MAP), rules(INLINE_MAP)
+print("OK  inline-map trigger `pull_request_target: {types: ...}` detected")
+
+
+# --- Fixture 18: permissions: write-all shorthand ---------------------------
+WRITE_ALL = """\
+on: push
+permissions: write-all
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ hashFiles('package-lock.json') }}
+"""
+assert "actions-write-cache" in rules(WRITE_ALL), rules(WRITE_ALL)
+print("OK  permissions: write-all detected as actions: write")
+
+READ_ALL = """\
+on: push
+permissions: read-all
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ hashFiles('package-lock.json') }}
+"""
+assert "actions-write-cache" not in rules(READ_ALL), rules(READ_ALL)
+print("OK  permissions: read-all NOT flagged as actions: write")
+
+
+# --- Fixture 19: job-level permissions (top-level has none) -----------------
+JOB_PERMS = """\
+on: push
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: ${{ hashFiles('package-lock.json') }}
+"""
+assert "actions-write-cache" in rules(JOB_PERMS), rules(JOB_PERMS)
+print("OK  job-level actions: write detected")
+
+
+# --- Fixture 20: docker/build-push-action push: true (separate lines) -------
+DOCKER_PUSH = """\
+on:
+  push:
+    tags: ['v*']
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          cache: 'npm'
+      - uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+"""
+assert "cache-in-release" in rules(DOCKER_PUSH), rules(DOCKER_PUSH)
+print("OK  docker/build-push-action push:true (multiline) detected as release")
+
+DOCKER_NO_PUSH = """\
+on:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          cache: 'npm'
+      - uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+"""
+assert "cache-in-release" not in rules(DOCKER_NO_PUSH), rules(DOCKER_NO_PUSH)
+print("OK  docker/build-push-action push:false NOT flagged as release")
+
+
 print("\nAll detector + writer + regression tests passed.")
